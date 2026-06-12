@@ -1,23 +1,22 @@
 #!/usr/bin/env python3
 """
-A500 选股扫描 V9.1 — 纯K线+成交量 + 3L体系 + 支撑位 + 波谷波峰仓位联动 + 数据清洗
+A500 选股扫描 V9.2 — 结构优先：走势形态 > 百分比数字
 简放体系：「逻辑选股·量价择时」
 
-V9.1 修复:
-  🔧 成交量数据清洗 — 自动检测并修正成交额→成交量的数据污染
-  ✅ 支撑位识别：20日低点、60日低点、前期价格密集区
-  ✅ B2 中继买点：缩量回踩**必须在支撑位附近**才有效
-  ✅ B4 恐慌买点：急跌后**在支撑位置缩量企稳**才是买点
-  ✅ 波谷/波峰识别：根据价位与高低点关系判断
-  ✅ 峰谷仓位联动：波谷→重仓，波峰→轻仓
+V9.2 重构:
+  🔧 波位判断：结构波谷(有序回撤+缩量反转) > 支撑波谷 > 波中
+  🔧 加速检测：波段涨幅+角度变陡+暴拉+量能，区分加速vs突破
+  🔧 底部质量：评估波段低点(缩量企稳/放量反转)
+  🔧 回撤性格：有序缩量下跌 vs 混乱放量砸盘
+  🔧 成交量清洗：自动检测并修正数据污染
 
 用法: python3 scan_a500_buy.py
 """
-import sqlite3, subprocess, sys, statistics, os
+import sqlite3, subprocess, sys, statistics
 from datetime import datetime, date, timedelta
 from collections import defaultdict
 
-DB = os.environ.get('A500_DB', os.path.join(os.path.dirname(__file__), 'astock_a500.db'))
+DB = '/home/zhfuyi/astock_a500.db'
 
 def is_trading_day(d):
     return d.weekday() < 5
@@ -38,7 +37,7 @@ conn.close()
 print(f"DB: {db_latest} ({cnt}/500) | Target: {target}")
 if db_latest < target or cnt < 450:
     print("Downloading...")
-    subprocess.run(['python3', os.path.join(os.path.dirname(__file__), 'download.py')],
+    subprocess.run(['python3', '-u', '/home/zhfuyi/download_a500.py'],
                    capture_output=True, text=True, timeout=120)
 
 # ===== Step 2: Data =====
@@ -118,6 +117,91 @@ def clean_volumes(closes, volumes):
 def calc_ma(values, n):
     return sum(values[-n:]) / n if len(values) >= n else None
 
+# ===== V9.2 新增：结构分析 =====
+def swing_low_quality(lows, closes, volumes, lookback=15):
+    """
+    V9.2: 评估最近一个波段低点的质量
+    返回: (质量评分, 低点价格, 低点日期索引)
+      3 = 缩量企稳+放量反转(最优)
+      2 = 缩量企稳
+      1 = 放量砸出的低点
+      0 = 无明确低点
+    """
+    if len(lows) < lookback:
+        return 0, lows[-1], -1
+    
+    # 找近lookback日最低点
+    low_idx = -1
+    low_price = float('inf')
+    for i in range(-lookback, -1):
+        if lows[i] < low_price:
+            low_price = lows[i]
+            low_idx = i
+    
+    if low_idx == -1:
+        return 0, low_price, -1
+    
+    # 评分
+    score = 1  # 至少有一个低点
+    
+    # 加分1: 低点处缩量（供应衰竭）
+    low_vol = volumes[low_idx]
+    avg_vol_before = sum(volumes[low_idx-5:low_idx]) / 5 if abs(low_idx) >= 5 else low_vol
+    if low_vol < avg_vol_before * 0.8:
+        score += 1  # 缩量企稳
+    
+    # 加分2: 低点后有放量阳线（需求出现）
+    if abs(low_idx) >= 3:
+        post_vols = volumes[low_idx+1:min(low_idx+5, 0) or None]
+        post_closes = closes[low_idx+1:min(low_idx+5, 0) or None]
+        if post_vols and post_closes:
+            if max(post_vols) > avg_vol_before * 1.3 and post_closes[-1] > closes[low_idx]:
+                score += 1  # 放量反转
+    
+    return min(score, 3), low_price, low_idx
+
+def pullback_character(highs, lows, closes, volumes):
+    """
+    V9.2: 评估从最高点回撤的"性格"
+    返回: 'orderly'(有序缩量下跌) | 'chaotic'(混乱放量砸) | 'neutral'
+    """
+    if len(highs) < 20:
+        return 'neutral', 0
+    
+    # 找近20日最高点
+    peak_idx = -1
+    peak_price = 0
+    for i in range(-20, -1):
+        if highs[i] > peak_price:
+            peak_price = highs[i]
+            peak_idx = i
+    
+    if peak_idx == -1:
+        return 'neutral', 0
+    
+    # 从高点到现在的下跌段
+    decline_volumes = volumes[peak_idx+1:] if peak_idx < -1 else volumes[-5:]
+    pre_peak_volumes = volumes[peak_idx-5:peak_idx] if abs(peak_idx) >= 5 else volumes[:peak_idx]
+    
+    avg_decline = sum(decline_volumes) / len(decline_volumes) if decline_volumes else volumes[-1]
+    avg_pre = sum(pre_peak_volumes) / len(pre_peak_volumes) if pre_peak_volumes else avg_decline
+    vol_ratio = avg_decline / avg_pre if avg_pre else 1
+    
+    # 波幅判断
+    peak_to_now = (closes[-1] - peak_price) / peak_price * 100
+    recent_range = max(highs[-5:]) - min(lows[-5:])
+    avg_range = sum(highs[i] - lows[i] for i in range(-10, -1)) / 9 if len(highs) >= 10 else recent_range
+    
+    is_chaotic = recent_range > avg_range * 1.8  # 近期波动显著放大
+    is_orderly = vol_ratio < 0.9 and not is_chaotic  # 缩量且不乱跳
+    
+    if is_chaotic:
+        return 'chaotic', vol_ratio
+    elif is_orderly:
+        return 'orderly', vol_ratio
+    else:
+        return 'neutral', vol_ratio
+
 def trend_type(highs, lows, closes):
     """V9.0 HH+HL 趋势判断（不变）"""
     if len(highs) < 40:
@@ -165,14 +249,68 @@ def had_big_rebound(closes):
     return False
 
 def is_accelerating(highs, closes, volumes, avg_vol):
-    """检测加速（近5日有放量大阳）"""
+    """
+    V9.2: 区分加速 vs 突破 — 看波段位置而非单日涨幅
+    
+    加速 = 一波上升末期（卖点）:
+      - 波段已累计大涨(>25%)
+      - K线角度变陡(近5日涨幅远超前期)
+      - 出现连续大阳或单日暴拉(>8%)
+      - 量能见顶或递减
+    
+    突破 = 一波上升初期（可买）:
+      - 前期横盘或微跌
+      - 首次放量突破关键位
+      - 累计涨幅不大
+    """
+    if len(closes) < 20:
+        return False, 'insufficient_data'
+    
+    # 1. 波段累计涨幅（从近20日低点到高点）
+    slice_lows = lows[-21:-1] if len(lows) >= 21 else lows[:-1]
+    low_20_price = min(slice_lows)
+    high_20 = max(highs[-21:-1]) if len(highs) >= 21 else highs[-1]
+    total_run = (high_20 - low_20_price) / low_20_price * 100
+    
+    # 2. K线角度（近5日平均涨速 vs 前期5日）
+    recent_5_chg = sum(abs((closes[i]-closes[i-1])/closes[i-1]*100) for i in range(-5, 0)) / 5
+    prior_5_chg = sum(abs((closes[i]-closes[i-1])/closes[i-1]*100) for i in range(-10, -5)) / 5
+    steepening = recent_5_chg > prior_5_chg * 1.5 and recent_5_chg > 2.5
+    
+    # 3. 暴拉检测（单日>8%或连续3日累计>15%）
+    has_surge = False
     for i in range(-5, 0):
-        if abs(i) < len(closes) and abs(i+1) < len(closes):
+        if abs(i+1) < len(closes):
             chg = (closes[i] - closes[i-1]) / closes[i-1] * 100
-            vol_ratio = volumes[i] / avg_vol if avg_vol else 0
-            if chg > 3 and vol_ratio > 1.5:
-                return True
-    return False
+            if chg > 8:
+                has_surge = True
+                break
+    if not has_surge:
+        surge_3d = (closes[-1] - closes[-4]) / closes[-4] * 100 if len(closes) >= 4 else 0
+        if surge_3d > 15:
+            has_surge = True
+    
+    # 4. 量能状态
+    vol_trend = volumes[-1] / (sum(volumes[-6:-1])/5) if len(volumes) >= 6 else 1
+    
+    # 综合判断
+    accel_score = 0
+    if total_run > 25: accel_score += 2  # 波段涨幅大
+    elif total_run > 15: accel_score += 1
+    if steepening: accel_score += 2      # K线角度在变陡
+    if has_surge: accel_score += 2       # 出现暴拉
+    if vol_trend > 2: accel_score += 1   # 量能暴增（高潮）
+    if vol_trend < 0.7: accel_score += 1 # 量能萎缩（跟不上）
+    
+    is_accel = accel_score >= 4
+    
+    return is_accel, {
+        'total_run': f'{total_run:.0f}%',
+        'steepening': steepening,
+        'has_surge': has_surge,
+        'vol_trend': f'{vol_trend:.1f}x',
+        'score': accel_score
+    }
 
 # ===== V9.0 新增：支撑位识别 =====
 def find_support_levels(lows, closes, volumes):
@@ -226,75 +364,82 @@ def calc_support_proximity(price, supports):
             best = (sup_price, sup_type, dist, strength)
     return best if best else (0, '无支撑', 99, 0)
 
-# ===== V9.0 新增：波谷/波峰识别 =====
+# ===== V9.2 重构：波谷/波峰识别（结构优先，数字辅助）=====
 def wave_position(closes, highs, lows, volumes, supports):
     """
-    V9.0: 波谷/波峰/波中 识别
+    V9.2: 波位识别 — 走势结构 > 百分比距离
     
-    波谷条件:
-      - 接近支撑位（<3%）
-      - 缩量（供应衰竭）
-      - 非加速区域
+    波谷判断（三个层次）:
+      🥇 结构波谷 = 有序缩量回踩 + 波段低点质量≥2 + 非加速
+      🥈 支撑波谷 = 接近支撑(<5%) + 缩量 + 非加速
+      🥉 数字波中 = 距前高距离分档（V9.0 保留）
     
-    波峰条件:
-      - 远离支撑（>10%）或接近前高（<3%）
-      - 放量或近期有加速
-    
-    返回: ('波谷'|'波峰'|'波中', 仓位建议, 详情)
+    波峰判断:
+      - 加速中 或 接近前高+放量
     """
     price = closes[-1]
     
-    # 找最近支撑
+    # 基础数据
     nearest_sup_price, sup_type, sup_dist, sup_str = calc_support_proximity(price, supports)
-    
-    # 找距15日高点的距离
     high_15 = max(highs[-16:-1]) if len(highs) > 15 else max(highs[:-1])
-    dist_from_high = (price - high_15) / high_15 * 100  # 负值=低于高点
+    dist_from_high = (price - high_15) / high_15 * 100
     
     avg_vol_20 = sum(volumes[-20:]) / 20 if len(volumes) >= 20 else volumes[-1]
     vol_ratio = volumes[-1] / avg_vol_20
-    
-    accelerating = is_accelerating(highs, closes, volumes, avg_vol_20)
+    accelerating, accel_info = is_accelerating(highs, closes, volumes, avg_vol_20)
     shrink_days = vol_shrink_days(volumes)
     
-    # --- 波谷判断 ---
-    # 条件：接近支撑位（<5%）+ 缩量 + 非加速
-    near_support = sup_dist < 5
-    supply_exhausting = shrink_days >= 2 or vol_ratio < 0.8
+    # --- V9.2: 结构质量评估 ---
+    sw_quality, sw_price, sw_idx = swing_low_quality(lows, closes, volumes)
+    pullback_type, pb_vol_ratio = pullback_character(highs, lows, closes, volumes)
     
-    if near_support and supply_exhausting and not accelerating:
-        pos_advice = '重仓 (波谷+供应衰竭)'
-        if sup_dist < 2:
-            pos_advice = '重仓 (波谷核心+强支撑)'
-        return ('波谷', pos_advice, 
-                f'距{sup_type}{sup_dist:.1f}% | 缩量{shrink_days}天 | 量比{vol_ratio:.2f}')
-    
-    # --- 波峰判断 ---
-    # 条件：接近前高（<3%）或 加速中
+    # --- 波峰判断（不可买区域）---
     near_high = abs(dist_from_high) < 3
     high_vol = vol_ratio > 1.3
     
     if accelerating or (near_high and high_vol):
-        pos_advice = '轻仓 (波峰+需求透支)'
+        advice = '轻仓 (加速中≈波峰)' if accelerating else '轻仓 (波峰+需求透支)'
+        detail = f'距15日高{dist_from_high:+.1f}% | 量比{vol_ratio:.2f}'
         if accelerating:
-            pos_advice = '轻仓 (加速中≈波峰)'
-        return ('波峰', pos_advice,
-                f'距15日高{dist_from_high:+.1f}% | 量比{vol_ratio:.2f}' + (' | ⚡加速中' if accelerating else ''))
+            detail += ' | ⚡加速中'
+        return ('波峰', advice, detail)
     
     if near_high and not high_vol:
         return ('波峰附近', '谨慎 (接近前高但无量)',
                 f'距15日高{dist_from_high:+.1f}% | 量比{vol_ratio:.2f} | 无量突破易假')
     
-    # --- 波中 ---
-    if dist_from_high < -8:
-        return ('波中(偏谷)', '适中偏重',
-                f'距15日高{dist_from_high:+.1f}% | 接近支撑区域')
-    elif dist_from_high > -5:
-        return ('波中(偏峰)', '适中偏轻',
-                f'距15日高{dist_from_high:+.1f}% | 接近波峰区域')
+    # --- V9.2: 结构波谷（最高优先级）---
+    # 条件：有序回撤 + 缩量企稳 + 供应衰竭
+    if (pullback_type == 'orderly' and sw_quality >= 2 and not accelerating
+        and shrink_days >= 2 and vol_ratio < 1.0):
+        quality_label = ['', '放量低点', '缩量企稳', '缩量企稳+放量反转'][sw_quality]
+        advice = '重仓 (结构波谷+供应衰竭)' if sw_quality >= 3 else '重仓 (结构波谷)'
+        detail = (f'{pullback_type}回撤 | {quality_label}@{sw_price:.1f} | '
+                  f'缩量{shrink_days}天 | 量比{vol_ratio:.2f}')
+        return ('波谷', advice, detail)
+    
+    # --- 支撑波谷（次优先级）---
+    if sup_dist < 5 and shrink_days >= 2 and vol_ratio < 0.8 and not accelerating:
+        return ('波谷', '重仓 (支撑波谷)',
+                f'距{sup_type}{sup_dist:.1f}% | 缩量{shrink_days}天 | 量比{vol_ratio:.2f}')
+    
+    # --- 波中（结构辅助分级）---
+    if dist_from_high < -12:
+        # 深回撤区
+        if pullback_type == 'orderly' and sw_quality >= 2:
+            return ('波中(偏谷)', '适中偏重 (有序回撤)',
+                    f'距高{dist_from_high:+.1f}% | {pullback_type} | {["","放量","缩量企稳","缩量反转"][sw_quality]}')
+        else:
+            return ('波中(偏谷)', '适中偏重',
+                    f'距高{dist_from_high:+.1f}%')
+    elif dist_from_high < -5:
+        if pullback_type == 'chaotic':
+            return ('波中', '谨慎 (波动剧烈)',
+                    f'距高{dist_from_high:+.1f}% | ⚠️混乱波动')
+        return ('波中', '适中', f'距高{dist_from_high:+.1f}%')
     else:
-        return ('波中', '适中',
-                f'距15日高{dist_from_high:+.1f}%')
+        return ('波中(偏峰)', '适中偏轻',
+                f'距高{dist_from_high:+.1f}% | 接近波峰区域')
 
 # ===== Step 3: V9.0 大盘排除法 =====
 up_count = down_count = 0
@@ -356,11 +501,11 @@ for code, rows in all_data.items():
     wave, pos_advice, wave_detail = wave_position(closes, highs, lows, volumes, supports)
     
     # --- 加速检测 ---
-    accelerating = is_accelerating(highs, closes, volumes, avg_vol_20)
+    accelerating, accel_info = is_accelerating(highs, closes, volumes, avg_vol_20)
     
     # --- 供应衰竭 ---
     shrink_days = vol_shrink_days(volumes)
-    is_supply_exhausted = shrink_days >= 2 or vol_ratio < 0.7
+    is_supply_exhausted = shrink_days >= 2 and vol_ratio < 0.7  # V9.2
     
     # --- 基础参数 ---
     high_15 = max(highs[-16:-1]) if len(highs) > 15 else max(highs[:-1])
@@ -391,23 +536,34 @@ for code, rows in all_data.items():
         continue
     
     # ============================================
-    # V9.0 B4 恐慌买点 ★★★ (最高优先级)
-    # 改进: 急跌后必须在支撑位置缩量企稳
+    # V9.2 B4 恐慌买点 ★★★ (结构优先)
+    # 条件: 恐慌急跌 + 有序回撤 + 低点质量≥2 + 近支撑 + 收阳/缩量企稳
+    # 不再用机械"反弹>5%排除"——看的是结构而非百分比
     # ============================================
     has_panic, panic_chg, panic_idx = had_panic_drop(closes)
-    had_rebound = had_big_rebound(closes)
+    
+    # V9.2: 计算结构质量（用于B4判断）
+    _sw_quality, _sw_price, _ = swing_low_quality(lows, closes, volumes)
+    _pullback_type, _ = pullback_character(highs, lows, closes, volumes)
     
     b4_triggered = False
     b4_detail = ''
     
-    if has_panic and not had_rebound and not accelerating:
-        # V9.0: 必须靠近支撑位（<4%）才算恐慌买点
+    # V9.2: 取消 had_big_rebound 机械排除
+    # 改为看回撤性格和底部质量
+    pullback_ok = _pullback_type in ('orderly', 'neutral')
+    swing_ok = _sw_quality >= 2
+    structure_ok = pullback_ok and swing_ok
+    
+    if has_panic and not accelerating and structure_ok:
+        # V9.2: 靠近支撑位或波段低点质量高
         if sup_dist < 4 and is_supply_exhausted:
-            if closes[-1] > opens[-1]:  # 收阳
+            if closes[-1] > opens[-1]:  # 收阳确认
                 b4_triggered = True
+                quality_label = ['','放量','缩量企稳','缩量反转'][_sw_quality]
                 b4_detail = (
-                    f'恐慌跌{panic_chg:+.1f}%→距{sup_type}({nearest_sup_price:.2f}){sup_dist:.1f}%企稳 | '
-                    f'缩量{shrink_days}天 | 量比{vol_ratio:.2f}'
+                    f'恐慌跌{panic_chg:+.1f}%→{_pullback_type}回撤→{quality_label}@{_sw_price:.1f} | '
+                    f'距{sup_type}{sup_dist:.1f}% | 缩量{shrink_days}天 | 量比{vol_ratio:.2f}'
                 )
                 confirmed.append({
                     'sig': 'B4★', 'code': code, 'name': name, 'price': closes[-1],
@@ -423,17 +579,26 @@ for code, rows in all_data.items():
                     'trend': trend, 'pb_15': pb_15, 'wave': wave,
                     'sup_type': sup_type, 'sup_dist': sup_dist,
                     'reason': '恐慌后等阳线',
-                    'detail': f'恐慌跌{panic_chg:+.1f}%→距{sup_type}{sup_dist:.1f}%缩量{shrink_days}天 | 等收阳确认'
+                    'detail': (f'{_pullback_type}回撤 | 恐慌跌{panic_chg:+.1f}% | '
+                              f'距{sup_type}{sup_dist:.1f}%缩量{shrink_days}天 | 等收阳确认')
                 })
-        elif is_mainline and is_supply_exhausted:
-            # 支撑不到但缩量，入观察
+        elif is_mainline and is_supply_exhausted and _sw_quality >= 2:
+            ql = ['','放量','缩量企稳','缩量反转']
             watch.append({
                 'code': code, 'name': name, 'price': closes[-1],
                 'trend': trend, 'pb_15': pb_15, 'wave': wave,
                 'sup_type': sup_type, 'sup_dist': sup_dist,
-                'reason': f'恐慌但距支撑{sup_type}{sup_dist:.1f}%偏远',
-                'detail': f'恐慌跌{panic_chg:+.1f}% | 缩量{shrink_days}天 | 距支撑{sup_type}{sup_dist:.1f}%'
+                'reason': f'{_pullback_type}回撤+{ql[_sw_quality]}(距支撑{sup_dist:.1f}%)',
+                'detail': f'恐慌跌{panic_chg:+.1f}% | {_pullback_type} | 缩量{shrink_days}天 | 距{sup_type}{sup_dist:.1f}%'
             })
+    elif has_panic and _pullback_type == 'chaotic' and is_mainline:
+        watch.append({
+            'code': code, 'name': name, 'price': closes[-1],
+            'trend': trend, 'pb_15': pb_15, 'wave': wave,
+            'sup_type': sup_type, 'sup_dist': sup_dist,
+            'reason': '混乱波动不适合B4',
+            'detail': f'恐慌跌{panic_chg:+.1f}% | ⚠️混乱波动({_pullback_type}) | 等企稳'
+        })
     
     # ============================================
     # V9.0 B2 中继买点 ★★★
@@ -450,7 +615,7 @@ for code, rows in all_data.items():
         if ma5 and ma20 and ma60 and ma5 > ma20 > ma60:
             ma_ok = True
         
-        if shrink_days >= 2 and closes[-1] > opens[-1] and pullback_ok and ma_ok and near_support:
+        if shrink_days >= 3 and closes[-1] > opens[-1] and pullback_ok and ma_ok and near_support:
             confirmed.append({
                 'sig': 'B2★', 'code': code, 'name': name, 'price': closes[-1],
                 'pb_15': pb_15, 'vol_ratio': vol_ratio,
@@ -462,7 +627,7 @@ for code, rows in all_data.items():
                 ),
                 'priority': 2
             })
-        elif shrink_days >= 2 and pullback_ok and ma_ok and not near_support:
+        elif shrink_days >= 3 and pullback_ok and ma_ok and not near_support:
             # 有缩量有回踩但不靠近支撑位 → 不符合简放原意
             watch.append({
                 'code': code, 'name': name, 'price': closes[-1],
@@ -513,7 +678,7 @@ for code, rows in all_data.items():
 
 # ===== Step 5: Output (V9.0 格式) =====
 print(f"\n{'='*60}")
-print(f"📊 A500 选股 | V9.0 支撑位+波谷波峰 | {latest} 收盘")
+print(f"📊 A500 选股 | V9.2 结构优先 | {latest} 收盘")
 print(f"  简放3L体系 | 缩量≠买点 支撑位是前提 | 波谷重仓·波峰轻仓")
 print(f"{'='*60}")
 
@@ -580,7 +745,7 @@ if watch:
             print(f"  波位:{w['wave']} | {w['detail']}")
 
 print(f"\n{'='*60}")
-print("📖 V9.0 核心法则（简放深度学习）：")
+print("📖 V9.2 核心法则（简放深度学习·结构优先）：")
 print("  ① 缩量回踩支撑位 ← 支撑位是B2/B4的前提")
 print("  ② 波谷（支撑+缩量）→ 重仓 | 波峰（加速+放量）→ 轻仓")
 print("  ③ 加速不看 | 反弹>5%排除 | 前半小时不操作")

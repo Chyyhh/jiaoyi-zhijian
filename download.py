@@ -5,9 +5,9 @@ Usage: python3 download_a500.py           # download latest missing date
        python3 download_a500.py 20260609  # download specific date
        python3 download_a500.py --all     # check & fill all missing dates
 """
-import sqlite3, requests, time, sys, json, os
+import sqlite3, requests, time, sys, json
 
-DB = os.environ.get('A500_DB', os.path.join(os.path.dirname(__file__), 'astock_a500.db'))
+DB = '/home/zhfuyi/astock_a500.db'
 TIMEOUT = 10
 BATCH_COMMIT = 50
 SLEEP = 0.05  # 50ms between requests (20 req/s)
